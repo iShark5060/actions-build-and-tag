@@ -1,5 +1,5 @@
 import { spawnSync } from 'node:child_process';
-import { cpSync, existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 
@@ -133,8 +133,48 @@ async function openPullRequest(branch, title) {
   console.log(`${branch}: pull request opened`);
 }
 
+function pnpmVersion(packageManager) {
+  const match = /^pnpm@(\d+)\.(\d+)\.(\d+)(?:\+.*)?$/.exec(String(packageManager ?? ''));
+  return match ? match.slice(1).map(Number) : null;
+}
+
+function pnpmIsOlder(left, right) {
+  for (let index = 0; index < 3; index += 1) {
+    if (left[index] !== right[index]) return left[index] < right[index];
+  }
+  return false;
+}
+
+// Keep pnpm itself current inside the major that package.json pins. It never crosses a major and never
+// goes backwards. A newer major is only logged. A failed self-update must not block the dependency updates.
+function bumpPnpm() {
+  const pinned = () => JSON.parse(readFileSync('package.json', 'utf8')).packageManager;
+  const before = pnpmVersion(pinned());
+  if (!before) return;
+  try {
+    pnpm(['self-update', `^${before[0]}`, '--yes']);
+    const after = pnpmVersion(pinned());
+    if (after && pnpmIsOlder(after, before)) {
+      git(['checkout', '--', 'package.json', 'pnpm-lock.yaml']);
+      console.log('pnpm: self-update would go backwards, keeping the pinned version');
+    }
+  } catch (error) {
+    git(['checkout', '--', 'package.json', 'pnpm-lock.yaml']);
+    console.error(`pnpm: self-update skipped (${error instanceof Error ? error.message : error})`);
+    return;
+  }
+  const latest = spawnSync('npm', ['view', 'pnpm', 'version'], { encoding: 'utf8' });
+  const latestMajor = Number(/^(\d+)\./.exec((latest.stdout || '').trim())?.[1]);
+  if (latestMajor > before[0]) {
+    console.log(
+      `pnpm ${latestMajor} is available. Staying on ${before[0]}.x until it is bumped by hand.`,
+    );
+  }
+}
+
 function collectDevelopment() {
   resetToMain();
+  bumpPnpm();
   updateWithActions(['update', '--latest', '--dev', '--lockfile-only', '--include-github-actions']);
   const actionsPatch = git(['diff', '--', workflowDir], { trim: false });
   git(['checkout', '--', workflowDir]);
@@ -272,6 +312,13 @@ function selfCheck() {
   if (rebaseCommand('@actions rebase')) throw new Error('self-check failed');
   if (rebaseCommand('@dal rebase')) throw new Error('self-check failed');
   if (rebaseCommand('@dependabot rebase')) throw new Error('self-check failed');
+  if (pnpmVersion('pnpm@12.10.1')?.join('.') !== '12.10.1') throw new Error('self-check failed');
+  if (pnpmVersion('pnpm@12.10.1+sha512.abc')?.join('.') !== '12.10.1')
+    throw new Error('self-check failed');
+  if (pnpmVersion('yarn@4.0.0') !== null) throw new Error('self-check failed');
+  if (!pnpmIsOlder([12, 9, 9], [12, 10, 1])) throw new Error('self-check failed');
+  if (pnpmIsOlder([12, 28, 0], [12, 10, 1])) throw new Error('self-check failed');
+  if (pnpmIsOlder([12, 10, 1], [12, 10, 1])) throw new Error('self-check failed');
   console.log('self-check ok');
 }
 
